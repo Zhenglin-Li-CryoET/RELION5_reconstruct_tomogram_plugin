@@ -32,7 +32,7 @@ command -v tilt
 3. 在 **Running → Additional arguments** 中输入以下参数，将 STAR 路径和尺寸改为项目所需的值。RELION 会提供输出目录和线程数。
 
    ```text
-   --t CtfRefine/job460/tomograms.star --w 4096 --h 4096 --d 2048 --binned_angpix 7.612 --generate_split_tomograms --no_proj
+   --t AlignTiltSeries/job010/aligned_tilt_series.star --w 4096 --h 4096 --d 2048 --binned_angpix 7.612 --generate_split_tomograms
    ```
 
    也可用 **ParamN - label / value** 输入带值的参数，例如 label 填 `t`、value 填 STAR 路径。开关参数直接放在 **Additional arguments**。路径含空格时，在 GUI 的命令参数中加引号。
@@ -44,9 +44,9 @@ command -v tilt
 
 ```bash
 /path/to/relion_imod_reconstruct \
-  --t CtfRefine/job460/tomograms.star --o ImodWbp/job001 \
+  --t AlignTiltSeries/job010/aligned_tilt_series.star --o ImodWbp/job001 \
   --w 4096 --h 4096 --d 2048 --binned_angpix 7.612 \
-  --generate_split_tomograms --no_proj --j 8
+  --generate_split_tomograms --j 8
 ```
 
 | 用途 | 参数 |
