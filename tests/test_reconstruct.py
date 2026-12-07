@@ -103,11 +103,22 @@ class ExternalJob(unittest.TestCase):
 
     def check_halves_and_resume(self):
         options = ("--generate_split_tomograms", "--tiltangle_offset", "3", "--do_proj", "--j", "2")
-        result = self.run_job(*options)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         job = self.root / "External/job001"
+        nodes_path = job / "RELION_OUTPUT_NODES.star"
+        # Force a failure after both volumes have been written.
+        nodes_path.mkdir(parents=True)
+        failed = self.run_job(*options)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertTrue((job / "RELION_JOB_EXIT_FAILURE").is_file())
+        self.assertEqual(failed.stdout.count("Preparing 4 aligned projections with 2 worker(s)"), 2)
+        self.assertEqual(len(list((job / "tomograms").glob("*.complete"))), 2)
+
+        nodes_path.rmdir()
+        result = self.run_job(*options, "--only_do_unfinished")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("already completed"), 2)
         self.assertTrue((job / "RELION_JOB_EXIT_SUCCESS").is_file())
-        self.assertEqual(result.stdout.count("Preparing 4 aligned projections with 2 worker(s)"), 2)
+        self.assertEqual(list((job / "tomograms").glob("*.complete")), [])
         table = starfile.read(job / "tomograms.star", parse_as_string=["rlnTomoName"])
         self.assertEqual(table.loc[0, "rlnTomoName"], "001")
         self.assertEqual(table.loc[0, "rlnTomoTomogramBinning"], 2)
@@ -126,9 +137,6 @@ class ExternalJob(unittest.TestCase):
         nodes = starfile.read(job / "RELION_OUTPUT_NODES.star")
         self.assertEqual(nodes.loc[0, "rlnPipeLineNodeName"], "External/job001/tomograms.star")
         self.assertTrue((job / "projections/rec_001_half2.mrc").is_file())
-        retry = self.run_job(*options, "--only_do_unfinished")
-        self.assertEqual(retry.returncode, 0, retry.stderr)
-        self.assertEqual(retry.stdout.count("already completed"), 2)
 
     @unittest.skipUnless(shutil.which("tilt"), "requires an actual IMOD tilt on PATH")
     def test_imod_off_center_bead(self):

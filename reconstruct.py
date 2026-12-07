@@ -314,6 +314,7 @@ def run(args):
         if column in table:
             table = table.drop(columns=column)
     table[SERIES] = table[SERIES].astype(object)
+    completed_markers = []
     for index, row in table.iterrows():
         abort_if_requested(args.o)
         name = str(row[NAME])
@@ -360,6 +361,7 @@ def run(args):
                 reconstruct(executable, inputs, selected, shape, unbinned, binning, pixel,
                             output, proj, args)
                 marker.write_text(stamp)
+            completed_markers.append(marker)
             table.loc[index, TOMOGRAM + (f"Half{half}" if half else "")] = str(output)
             if proj:
                 table.loc[index, PROJECTIONS[half]] = str(proj)
@@ -388,6 +390,9 @@ def run(args):
         "rlnPipeLineNodeName": [str(target)],
         "rlnPipeLineNodeTypeLabel": [NODE_TYPE],
     })}, args.o / "RELION_OUTPUT_NODES.star")
+    abort_if_requested(args.o)
+    for marker in completed_markers:
+        marker.unlink(missing_ok=True)
 
 
 def arguments(argv):
