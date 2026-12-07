@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+plugin_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+python_executable=${RELION_IMOD_PYTHON:-"$plugin_dir/.venv/bin/python"}
+if [[ -z ${RELION_IMOD_PYTHON:-} && ! -x "$python_executable" ]]; then
+    python_executable=python3
+fi
+exec "$python_executable" "$plugin_dir/reconstruct.py" "$@"
