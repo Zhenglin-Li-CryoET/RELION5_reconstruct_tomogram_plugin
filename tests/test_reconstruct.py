@@ -81,11 +81,19 @@ class ExternalJob(unittest.TestCase):
                               cwd=self.root, env=self.env, capture_output=True, text=True)
 
     def test_halves_and_resume(self):
-        options = ("--generate_split_tomograms", "--tiltangle_offset", "3")
         self.env["EXPECTED_ANGLES"] = "[-34, -9, 21, 48]"
         self.env["EXPECTED_XTILTS"] = "[2.5, 2.5, 2.5, 2.5]"
+        self.check_halves_and_resume()
+
+    @unittest.skipUnless(shutil.which("tilt"), "requires an actual IMOD tilt on PATH")
+    def test_imod_halves_and_resume(self):
+        self.env["PATH"] = os.environ["PATH"]
+        self.check_halves_and_resume()
+
+    def check_halves_and_resume(self):
+        options = ("--generate_split_tomograms", "--tiltangle_offset", "3")
         result = self.run_job(*options)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         job = self.root / "External/job001"
         self.assertTrue((job / "RELION_JOB_EXIT_SUCCESS").is_file())
         table = starfile.read(job / "tomograms.star", parse_as_string=["rlnTomoName"])
@@ -97,6 +105,7 @@ class ExternalJob(unittest.TestCase):
             with mrcfile.open(path) as volume:
                 self.assertEqual(volume.data.shape, (4, 5, 7))
                 self.assertEqual(float(volume.voxel_size.z), 4)
+                self.assertTrue(np.isfinite(volume.data).all())
                 maxima.append(float(volume.data.max()))
         self.assertAlmostEqual(maxima[1] / maxima[0], 2)
         updated = starfile.read(self.root / table.loc[0, "rlnTomoTiltSeriesStarFile"])
@@ -202,6 +211,8 @@ class ExternalJob(unittest.TestCase):
                         sampling = [float(volume.voxel_size[axis]) for axis in ("x", "y", "z")]
                         results.append((peak[::-1], volume.data.shape, sampling, tilts))
                 native, plugin = results
+                print(f"\nBin {binning}, Y tilt offset {offset:+g} deg: "
+                      f"RELION XYZ peak {native[0].tolist()}, IMOD XYZ peak {plugin[0].tolist()}")
                 self.assertEqual(native[1], plugin[1])
                 np.testing.assert_allclose(native[2], plugin[2], atol=1e-5, rtol=0)
                 for column in ("rlnTomoXTilt", "rlnTomoYTilt", "rlnTomoZRot",

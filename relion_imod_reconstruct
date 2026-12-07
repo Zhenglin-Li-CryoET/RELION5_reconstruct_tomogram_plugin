@@ -2,8 +2,13 @@
 set -euo pipefail
 
 plugin_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-python_executable=${RELION_IMOD_PYTHON:-"$plugin_dir/.venv/bin/python"}
-if [[ -z ${RELION_IMOD_PYTHON:-} && ! -x "$python_executable" ]]; then
+if [[ -n ${RELION_IMOD_PYTHON:-} ]]; then
+    python_executable=$RELION_IMOD_PYTHON
+elif [[ -n ${CONDA_PREFIX:-} && -x "$CONDA_PREFIX/bin/python" ]]; then
+    python_executable="$CONDA_PREFIX/bin/python"
+elif [[ -x "$plugin_dir/.venv/bin/python" ]]; then
+    python_executable="$plugin_dir/.venv/bin/python"
+else
     python_executable=python3
 fi
 exec "$python_executable" "$plugin_dir/reconstruct.py" "$@"

@@ -6,13 +6,13 @@
 
 ## 安装
 
-在登录节点上，把仓库放在 GUI 与计算节点均可访问的共享目录。安装依赖需要 Python 3.10 或更新版本。
+在登录节点上，把仓库放在 GUI 与计算节点均可访问的共享目录。使用 Conda 创建插件的 Python 环境，RELION 和 IMOD 继续由集群 module 提供。
 
 ```bash
 git clone https://github.com/Zhenglin-Li-CryoET/RELION5_reconstruct_tomogram_plugin.git
 cd RELION5_reconstruct_tomogram_plugin
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+conda env create -f environment.yml
+conda activate relion-imod
 ./relion_imod_reconstruct --help
 ```
 
@@ -23,7 +23,7 @@ module load relion/5.0_20260113 imod/5.0.2_cuda12
 command -v tilt
 ```
 
-启动器会使用仓库内的 `.venv`。使用已有 Python 环境时，可在提交环境中将 `RELION_IMOD_PYTHON` 指向那个环境的 Python 可执行文件。
+从已激活 `relion-imod` 的终端启动 GUI。队列脚本若不继承 Conda 环境，请在执行插件前激活它，或将 `RELION_IMOD_PYTHON` 设为该环境中 `bin/python` 的绝对路径。
 
 ## 在 GUI 中运行
 
@@ -63,17 +63,20 @@ command -v tilt
 ## 验证与排错
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+conda activate relion-imod
+python -m unittest discover -s tests -v
 ```
 
 测试分三层。
 
 - **坐标公式**。用 RELION 5.0.1 的投影矩阵和 IMOD `tilt` 源码中的投影与输出轴转换公式，对照 3,240 个投影坐标。覆盖非零 X tilt、正负 Y tilt、Z rotation、Å 平移、奇偶尺寸、整数和非整数 binning、非零 XYZ 原点以及正负 tilt angle offset。当前最大误差为 `2.84e-14` 个输入像素。
 - **作业接口**。用模拟 `tilt` 检查传入的 X/Y 角文件、滤波参数、两半输出、STAR 注册、中止和续跑。Tilt angle offset 只加到 Y tilt，同时写入对应的输出 STAR。
-- **实际可执行文件对照**。加载两个目标 module 后执行同一测试命令。测试会让原生 RELION 和 IMOD 路径重构完全相同的合成倾斜序列，比较体尺寸、XYZ 轴顺序、体素采样、STAR 中的倾角和平移，以及偏心点的 XYZ 峰值坐标。峰值允许相差 1 个输出体素，以容纳两种算法的插值与滤波差异。当前云机缺少真实可执行文件，此项以及单独的 IMOD 偏心点测试均被跳过。
+- **实际可执行文件对照**。加载两个目标 module 后执行同一测试命令。测试会让原生 RELION 和 IMOD 路径重构完全相同的合成倾斜序列，比较体尺寸、XYZ 轴顺序、体素采样、STAR 中的倾角和平移，以及偏心点的 XYZ 峰值坐标。峰值允许相差 1 个输出体素，以容纳两种算法的插值与滤波差异。真实 IMOD 测试也会检查去噪两半的输出、STAR 注册和续跑。
 
 几何一致性与体素强度是两项独立检查。IMOD 使用其 WBP 径向滤波，插件的对齐重采样也与 RELION 的低通重采样不同，因此逐体素灰度不应作为坐标一致性的判据。建议在目标集群先跑实际对照，再用一个小型已对齐 tilt series 在 GUI 中试跑。
 
 - 缺少 `tilt` 时，检查计算节点而非仅登录节点上的 module。
 - 作业失败时，先查看 External 作业目录中的 `run.err` 和 `run.out`。
-- 当前开发环境没有目标 RELION 和 IMOD module。真实 IMOD 数值及目标集群 GUI/队列兼容性需要用上述步骤验证。
+### 已验证的版本
+
+云端通过 Conda 安装了 Bioconda RELION 包 `5.1.1-he832cf0_1`，实际可执行文件报告 RELION 5.1.0。IMOD 使用公开源码镜像的 4.8.39 CPU `tilt`（提交 `499d656`）。此组合下 7 项测试全部通过，包括 3 组实际双重构对照和真实 IMOD 两半重构。目标集群的 `relion/5.0_20260113`、`imod/5.0.2_cuda12` 以及 GUI 和队列仍需在集群上验证。
