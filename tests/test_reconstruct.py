@@ -24,6 +24,9 @@ assert sys.argv[1:] == ["-StandardInput"]
 params = dict(line.split(maxsplit=1) for line in sys.stdin.read().splitlines() if " " in line)
 assert params["Radial"] == "0.5 0"
 assert params["Mode"] == "2"
+if "EXPECTED_THREADS" in os.environ:
+    assert os.environ["OMP_NUM_THREADS"] == os.environ["EXPECTED_THREADS"]
+    assert os.environ["IMOD_PROCESSORS"] == os.environ["EXPECTED_THREADS"]
 start, end = map(int, params["Slice"].split(","))
 angles = np.loadtxt(params["TiltFile"])
 if "EXPECTED_ANGLES" in os.environ:
@@ -80,9 +83,17 @@ class ExternalJob(unittest.TestCase):
                                "--d", "8", "--binned_angpix", "4", *options],
                               cwd=self.root, env=self.env, capture_output=True, text=True)
 
+    def test_default_dimensions_and_projection(self):
+        from reconstruct import arguments
+
+        args = arguments(["--t", "aligned.star", "--o", "External/job001"])
+        self.assertEqual((args.w, args.h, args.d), (4096, 4096, 2048))
+        self.assertFalse(args.do_proj)
+
     def test_halves_and_resume(self):
         self.env["EXPECTED_ANGLES"] = "[-34, -9, 21, 48]"
         self.env["EXPECTED_XTILTS"] = "[2.5, 2.5, 2.5, 2.5]"
+        self.env["EXPECTED_THREADS"] = "2"
         self.check_halves_and_resume()
 
     @unittest.skipUnless(shutil.which("tilt"), "requires an actual IMOD tilt on PATH")
@@ -91,11 +102,12 @@ class ExternalJob(unittest.TestCase):
         self.check_halves_and_resume()
 
     def check_halves_and_resume(self):
-        options = ("--generate_split_tomograms", "--tiltangle_offset", "3")
+        options = ("--generate_split_tomograms", "--tiltangle_offset", "3", "--do_proj", "--j", "2")
         result = self.run_job(*options)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         job = self.root / "External/job001"
         self.assertTrue((job / "RELION_JOB_EXIT_SUCCESS").is_file())
+        self.assertEqual(result.stdout.count("Preparing 4 aligned projections with 2 worker(s)"), 2)
         table = starfile.read(job / "tomograms.star", parse_as_string=["rlnTomoName"])
         self.assertEqual(table.loc[0, "rlnTomoName"], "001")
         self.assertEqual(table.loc[0, "rlnTomoTomogramBinning"], 2)
@@ -139,7 +151,9 @@ class ExternalJob(unittest.TestCase):
         self.env["PATH"] = os.environ["PATH"]
         result = self.run_job("--w", "64", "--h", "64", "--d", "48", "--binned_angpix", "2")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        path = self.root / "External/job001/tomograms/rec_001.mrc"
+        job = self.root / "External/job001"
+        self.assertFalse((job / "projections").exists())
+        path = job / "tomograms/rec_001.mrc"
         with mrcfile.open(path) as reconstructed:
             peak = np.unravel_index(np.argmax(reconstructed.data), reconstructed.data.shape)
         np.testing.assert_allclose(peak, (29, 25, 43), atol=2)

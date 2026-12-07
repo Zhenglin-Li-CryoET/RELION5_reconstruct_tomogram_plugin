@@ -32,33 +32,42 @@ command -v tilt
 3. 在 **Running → Additional arguments** 中输入以下参数，将 STAR 路径和尺寸改为项目所需的值。RELION 会提供输出目录和线程数。
 
    ```text
-   --t AlignTiltSeries/job010/aligned_tilt_series.star --w 4000 --h 4000 --d 1200 --binned_angpix 10
+   --t CtfRefine/job460/tomograms.star --w 4096 --h 4096 --d 2048 --binned_angpix 7.612 --generate_split_tomograms --no_proj
    ```
 
    也可用 **ParamN - label / value** 输入带值的参数，例如 label 填 `t`、value 填 STAR 路径。开关参数直接放在 **Additional arguments**。路径含空格时，在 GUI 的命令参数中加引号。
 
-4. 需要为 cryoCARE 生成去噪输入时，追加 `--generate_split_tomograms`。它从同一组倾斜角各自重构 even 和 odd 电影帧，对应 STAR 的 `rlnMicrographNameEven` 和 `rlnMicrographNameOdd`。这两列须在 Motion correction 开启去噪输入并完成倾斜序列对齐后可用。有意用交替 tilt 行拆分时，额外加 `--split_by_tilt`。两种拆分的噪声和角度覆盖条件不同。
-5. 通过 **Running** 设置线程数及队列并运行。完成后在下游 **Denoise tomograms** 或其他作业中选择 `External/jobNNN/tomograms.star`。输入 STAR 经 External 的附加参数传入，因此 GUI 不会为上游输入绘制依赖边；下游输出由 `RELION_OUTPUT_NODES.star` 注册。
+4. 示例中的 `--generate_split_tomograms` 会生成 cryoCARE 去噪输入。只需要完整重构体时，省略该参数。它从同一组倾斜角各自重构 even 和 odd 电影帧，对应 STAR 的 `rlnMicrographNameEven` 和 `rlnMicrographNameOdd`。这两列须在 Motion correction 开启去噪输入并完成倾斜序列对齐后可用。有意用交替 tilt 行拆分时，额外加 `--split_by_tilt`。两种拆分的噪声和角度覆盖条件不同。
+5. 例如在 **Running → Number of threads** 填 `8`，并在队列中为同一个任务申请 8 个 CPU。RELION 会自动传入 `--j 8`，附加参数中无需重复填写。插件并行准备对齐堆栈中的投影，并为 IMOD `tilt` 设置相同的线程请求。日志中的 `Preparing … with … worker(s)` 显示对齐堆栈实际使用的工作线程数。IMOD 阶段能用多少线程取决于安装版本，磁盘 I/O 也会影响总耗时。tomogram 和两个 half 仍依次处理。完成后在下游 **Denoise tomograms** 或其他作业中选择 `External/jobNNN/tomograms.star`。输入 STAR 经 External 的附加参数传入，因此 GUI 不会为上游输入绘制依赖边；下游输出由 `RELION_OUTPUT_NODES.star` 注册。
+
+直接从 RELION 项目根目录运行时，用 `--j 8` 显式设置线程数。将启动器路径替换为共享目录中的实际路径。
+
+```bash
+/path/to/relion_imod_reconstruct \
+  --t CtfRefine/job460/tomograms.star --o ImodWbp/job001 \
+  --w 4096 --h 4096 --d 2048 --binned_angpix 7.612 \
+  --generate_split_tomograms --no_proj --j 8
+```
 
 | 用途 | 参数 |
 | --- | --- |
 | 从 optimisation set 取 tomograms STAR | 用 `--i path/optimisation_set.star` 替代 `--t` |
 | 只重构一个 tomogram | `--tn TOMO_NAME` |
-| 设置未分箱 X/Y/Z 尺寸 | `--w`、`--h`、`--d` |
+| 设置未分箱 X/Y/Z 尺寸 | `--w`、`--h`、`--d`，默认 4096 × 4096 × 2048 |
 | 设置最终采样 | `--binned_angpix 10` 或 `--bin 4` |
 | 平移倾斜角并写入输出 STAR | `--tiltangle_offset 3` |
 | 设置未分箱重构原点 | `--x0`、`--y0`、`--z0` |
-| 写中心 Z 切片和 | 默认开启；用 `--centre_proj`、`--thickness_proj` 调整，或用 `--no_proj` 关闭 |
+| 写中心 Z 切片和 | 默认关闭（`--no_proj`）；用 `--do_proj` 开启，并可用 `--centre_proj`、`--thickness_proj` 调整 |
 | 跳过输入及参数均匹配的已完成体 | 继续同一作业时加 `--only_do_unfinished` |
 | 覆盖 Etomo 滤波参数 | `--cutoff 0.5 --falloff 0`，二者均可省略 |
 
-输出包括 `tomograms.star`、`tilt_series/*.star`、`tomograms/*.mrc`，以及默认开启的 `projections/*.mrc`。去噪模式写 `_half1` 和 `_half2` 两个体及对应 STAR 字段。临时对齐堆栈放在作业输出目录下并在运行结束时清理，提交前应为一份浮点对齐堆栈及重构体预留空间。
+输出包括 `tomograms.star`、`tilt_series/*.star`、`tomograms/*.mrc`，以及指定 `--do_proj` 时的 `projections/*.mrc`。去噪模式写 `_half1` 和 `_half2` 两个体及对应 STAR 字段。临时对齐堆栈放在作业输出目录下并在运行结束时清理，提交前应为一份浮点对齐堆栈及重构体预留空间。
 
 ## 兼容范围
 
 插件实现 External 作业中的 IMOD WBP。标准输入为 RELION 5 的 `data_global` + 每个 tilt series 独立 STAR，几何取自 RELION 的欧拉角和 Å 平移列。图像支持独立 MRC、`index@stack` 和具有逐倾角 STAR 的 MRC 堆栈。它以 RELION 项目根目录为工作目录，并保留输出中其他 STAR 数据字段。旧式 RELION 4 内嵌 STAR / 投影矩阵需先转换到 RELION 5 的欧拉角格式。
 
-原生 **Reconstruct tomograms** 作业仍可用于 RELION 专属的 Fourier inversion、CTF/Wiener 重构和 MPI。它们不是 IMOD WBP 的选项。External 路径按 tomogram 顺序执行，使用 IMOD 的 CPU 线程；用实空间抗混叠和仿射重采样准备 IMOD 的对齐堆栈。输出体的数值与 RELION 原生重构不同。
+插件对输入像素做实空间抗混叠和仿射重采样，再用 IMOD WBP 重构。它保留 STAR 中的 CTF 元数据，但这一步不应用 CTF 校正。若上游已对输入图像进行 CTF 校正，重构使用的是那些已校正的图像。RELION 原生 **Reconstruct tomograms** 作业提供 Fourier inversion、CTF/Wiener 重构和 MPI。
 
 ## 验证与排错
 
@@ -79,4 +88,4 @@ python -m unittest discover -s tests -v
 - 作业失败时，先查看 External 作业目录中的 `run.err` 和 `run.out`。
 ### 已验证的版本
 
-云端通过 Conda 安装了 Bioconda RELION 包 `5.1.1-he832cf0_1`，实际可执行文件报告 RELION 5.1.0。IMOD 使用公开源码镜像的 4.8.39 CPU `tilt`（提交 `499d656`）。此组合下 7 项测试全部通过，包括 3 组实际双重构对照和真实 IMOD 两半重构。目标集群的 `relion/5.0_20260113`、`imod/5.0.2_cuda12` 以及 GUI 和队列仍需在集群上验证。
+云端通过 Conda 安装了 Bioconda RELION 包 `5.1.1-he832cf0_1`，实际可执行文件报告 RELION 5.1.0。IMOD 使用公开源码镜像的 4.8.39 CPU `tilt`（提交 `499d656`）。此组合下 8 项测试全部通过，包括 3 组实际双重构对照和真实 IMOD 两半重构。目标集群的 `relion/5.0_20260113`、`imod/5.0.2_cuda12` 以及 GUI 和队列仍需在集群上验证。

@@ -1,6 +1,7 @@
 """RELION 5 External job that reconstructs aligned tilt series with IMOD tilt."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -171,7 +172,9 @@ def write_stack(path, images, views, canvas, image_shape, binning, sampling, arg
     with mrcfile.new_mmap(path, shape=(len(images), *canvas), mrc_mode=2) as aligned:
         aligned.set_image_stack()
         aligned.voxel_size = sampling
-        for i, (image, (_, _, matrix, source_center)) in enumerate(zip(images, views)):
+        def write_view(i):
+            image = images[i]
+            _, _, matrix, source_center = views[i]
             abort_if_requested(args.o)
             frame = read_image(image)
             if frame.shape != image_shape or not np.isfinite(frame).all():
@@ -186,6 +189,15 @@ def write_stack(path, images, views, canvas, image_shape, binning, sampling, arg
             ndimage.affine_transform(frame, matrix, source_center - matrix @ center,
                                      output=aligned.data[i], order=1,
                                      mode="constant", cval=mean, prefilter=False)
+        workers = min(args.j, len(images))
+        print(f"Preparing {len(images)} aligned projections with {workers} worker(s)", flush=True)
+        if workers == 1:
+            for i in range(len(images)):
+                write_view(i)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for _ in pool.map(write_view, range(len(images))):
+                    pass
         aligned.update_header_stats()
 
 
@@ -387,17 +399,18 @@ def arguments(argv):
     parser.add_argument("--pipeline_control", "--pipeline-control", type=Path,
                         help=argparse.SUPPRESS)
     parser.add_argument("--tn", help="reconstruct one tomogram by name")
-    for axis, default in (("w", 4000), ("h", 4000), ("d", 2000)):
-        parser.add_argument(f"--{axis}", type=int, default=default, help="unbinned dimension")
+    for axis, default in (("w", 4096), ("h", 4096), ("d", 2048)):
+        parser.add_argument(f"--{axis}", type=int, default=default, help=f"unbinned dimension (default {default})")
     sampling = parser.add_mutually_exclusive_group()
     sampling.add_argument("--binned_angpix", type=float, help="output voxel size in angstroms; default 10")
     sampling.add_argument("--bin", type=float, help="binning relative to the input tilt series")
     parser.add_argument("--generate_split_tomograms", action="store_true", help="write independent halves")
     parser.add_argument("--split_by_tilt", action="store_true", help="split alternating tilt rows instead of movie frames")
     projection = parser.add_mutually_exclusive_group()
-    projection.add_argument("--do_proj", action="store_true", help="write central Z-slice sum (default)")
-    projection.add_argument("--no_proj", dest="do_proj", action="store_false")
-    parser.set_defaults(do_proj=True)
+    projection.add_argument("--do_proj", action="store_true", help="write central Z-slice sum")
+    projection.add_argument("--no_proj", dest="do_proj", action="store_false",
+                            help="omit central Z-slice sum (default)")
+    parser.set_defaults(do_proj=False)
     parser.add_argument("--centre_proj", type=int, default=0)
     parser.add_argument("--thickness_proj", type=int, default=10)
     parser.add_argument("--tiltangle_offset", type=float, default=0)
@@ -407,7 +420,7 @@ def arguments(argv):
     parser.add_argument("--falloff", type=float, default=0, help="IMOD Gaussian falloff sigma in cycles/pixel")
     parser.add_argument("--keep_mean", action="store_true")
     parser.add_argument("--only_do_unfinished", action="store_true")
-    parser.add_argument("--j", type=int, default=1, help="threads for IMOD tilt")
+    parser.add_argument("--j", type=int, default=1, help="threads for alignment and IMOD tilt (default 1)")
     args = parser.parse_args(argv)
     if args.pipeline_control is not None and args.pipeline_control.resolve() != args.o.resolve():
         parser.error("--pipeline_control and --o must designate the same job directory")
