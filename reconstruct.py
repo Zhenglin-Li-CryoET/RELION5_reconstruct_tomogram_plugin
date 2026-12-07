@@ -81,14 +81,18 @@ def rotation(x_tilt, y_tilt, z_rotation):
                      [-sy, cy*sx, cy*cx]])
 
 
-def aligned_geometry(tilts, image_shape, output_shape, unbinned, binning, pixel, origin):
+def volume_center(shape):
+    # IMOD uses an integer half-width and reverses Z with RotateBy90.
+    width, height, depth = shape
+    return np.array([width // 2 - 0.5, (height - 1) / 2, depth - 0.5 - depth // 2])
+
+
+def aligned_geometry(tilts, image_shape, output_shape, unbinned, binning, pixel, origin,
+                     minimum_canvas=4):
     """Map coordinates in a centered IMOD stack into each RELION image."""
     ny, nx = image_shape
-    width, height, depth = output_shape
-    # IMOD uses an integer half-width and reverses Z with RotateBy90.
-    center = np.array([width // 2 - 0.5, (height - 1) / 2,
-                       depth - 0.5 - depth // 2])
-    specimen_offset = center * binning + origin - np.array(
+    width, height, _ = output_shape
+    specimen_offset = volume_center(output_shape) * binning + origin - np.array(
         [size // 2 for size in unbinned])
     views = []
     max_x = max_y = 0.0
@@ -112,8 +116,8 @@ def aligned_geometry(tilts, image_shape, output_shape, unbinned, binning, pixel,
         # scipy indexes rows and columns as Y,X.
         views.append((x_tilt, y_tilt, binning * rotate_xy[::-1, ::-1], source_center[::-1]))
 
-    canvas_x = max(4, width, 2 * math.ceil(max_x + 1))
-    canvas_y = max(4, height, 2 * math.ceil(max_y + 1))
+    canvas_x = max(minimum_canvas, width, 2 * math.ceil(max_x + 1))
+    canvas_y = max(minimum_canvas, height, 2 * math.ceil(max_y + 1))
     # Make the requested Y slice range exactly symmetric around the stack center.
     canvas_y += (canvas_y - height) % 2
     return views, (canvas_y, canvas_x)
@@ -201,19 +205,9 @@ def write_stack(path, images, views, canvas, image_shape, binning, sampling, arg
         aligned.update_header_stats()
 
 
-def run_tilt(executable, scratch, views, shape, canvas, args):
-    w, h, d = shape
-    low = (canvas[0] - h) // 2
-    np.savetxt(scratch / "angles.tlt", [view[1] for view in views], fmt="%.12g")
-    np.savetxt(scratch / "angles.xtilt", [view[0] for view in views], fmt="%.12g")
-    parameters = (
-        "InputProjections aligned.mrcs\nOutputFile volume.mrc\n"
-        f"TiltFile angles.tlt\nXTiltFile angles.xtilt\nXTiltInterp 0\n"
-        f"Width {w}\nThickness {d}\nSlice {low},{low + h - 1}\n"
-        f"Radial {args.cutoff:g} {args.falloff:g}\nMode 2\nRotateBy90\n"
-    )
-    print(f"IMOD tilt parameters:\n{parameters}", flush=True)
-    with (scratch / "tilt.in").open("w+") as commands:
+def run_imod(executable, program, scratch, parameters, args):
+    print(f"IMOD {program} parameters:\n{parameters}", flush=True)
+    with (scratch / f"{program}.in").open("w+") as commands:
         commands.write(parameters)
         commands.seek(0)
         with subprocess.Popen([executable, "-StandardInput"], cwd=scratch, stdin=commands,
@@ -236,19 +230,95 @@ def run_tilt(executable, scratch, views, shape, canvas, args):
                         os.killpg(proc.pid, signal.SIGKILL)
                         proc.wait()
     if result:
-        raise RuntimeError(f"IMOD tilt exited with status {result}")
+        raise RuntimeError(f"IMOD {program} exited with status {result}")
+
+
+def phase_flip(executable, scratch, tilt_rows, optics, sampling, canvas, center_offset, args):
+    """Apply the IMOD strip-based phase flip to one aligned stack."""
+    required = ("rlnDefocusU", "rlnDefocusV")
+    if any(label not in tilt_rows for label in required):
+        raise ValueError("CTF phase flipping requires rlnDefocusU and rlnDefocusV in the tilt STAR; "
+                         "use --no_ctf to run uncorrected WBP")
+    defocus = tilt_rows[list(required)].to_numpy(dtype=float)
+    if not np.isfinite(defocus).all() or (defocus <= 0).any():
+        raise ValueError("CTF phase flipping requires finite, positive underfocus values in Å")
+    if "rlnPhaseShift" in tilt_rows:
+        phase = tilt_rows["rlnPhaseShift"].to_numpy(dtype=float)
+        if not np.isfinite(phase).all() or np.any(phase != 0):
+            raise ValueError("This CTF mode requires zero phase-plate shift; use --no_ctf for these inputs")
+
+    voltage, cs, contrast, hand = (float(optics[label]) for label in
+        ("rlnVoltage", "rlnSphericalAberration", "rlnAmplitudeContrast", "rlnTomoHand"))
+    slope = float(optics.get("rlnTomoDefocusSlope", 1))
+    if (not np.isfinite([voltage, cs, contrast, hand, slope]).all() or voltage <= 0
+            or not voltage.is_integer() or cs < 0 or not 0 <= contrast < 1
+            or hand not in {-1, 1} or slope <= 0):
+        raise ValueError("Invalid voltage, Cs, amplitude contrast, handedness or defocus slope for CTF")
+    angles = tilt_rows[Y_TILT].to_numpy(dtype=float)
+    # For the RELION beam-depth convention, d(defocus)/dx is
+    # -hand * slope * tan(Y tilt) on the plane through the specimen center.
+    gradient = -hand * slope * np.tan(np.radians(angles))
+    ctf_angles = np.degrees(np.arctan(gradient))
+    nominal_focus = defocus.mean(axis=1)
+    for i, (_, row) in enumerate(tilt_rows.iterrows()):
+        beam_depth = rotation(float(row.get("rlnTomoXTilt", 0)), angles[i], 0)[2]
+        nominal_focus[i] += float(optics[PIXEL]) * hand * slope * (beam_depth @ center_offset)
+    # IMOD measures strip positions relative to integer half-width.
+    nominal_focus += gradient * sampling * (canvas[1] // 2 - (canvas[1] - 1) / 2)
+    if not np.isfinite(nominal_focus).all() or (nominal_focus <= 0).any():
+        raise ValueError("CTF crop center maps outside the supported positive underfocus range")
+    np.savetxt(scratch / "ctf_angles.tlt", ctf_angles, fmt="%.12g")
+    with (scratch / "defocus.txt").open("w") as table:
+        for index, (angle, focus) in enumerate(zip(ctf_angles, nominal_focus), start=1):
+            version = " 2" if index == 1 else ""
+            table.write(f"{index} {index} {angle:.12g} {angle:.12g} {focus / 10:.12g}{version}\n")
+    parameters = (
+        "InputStack aligned.mrcs\nOutputFileName phase_flipped.mrcs\n"
+        "AngleFile ctf_angles.tlt\nDefocusFile defocus.txt\n"
+        f"PixelSize {sampling / 10:.12g}\nVoltage {int(voltage)}\n"
+        f"SphericalAberration {cs:.12g}\nAmplitudeContrast {contrast:.12g}\n"
+        "DefocusTol 200\nInterpolationWidth 15\n"
+    )
+    run_imod(executable, "ctfphaseflip", scratch, parameters, args)
+    with mrcfile.mmap(scratch / "phase_flipped.mrcs", mode="r") as corrected:
+        if corrected.data.shape != (len(tilt_rows), *canvas):
+            raise ValueError("IMOD ctfphaseflip returned an unexpected projection stack shape")
+    (scratch / "aligned.mrcs").unlink()
+    return "phase_flipped.mrcs"
+
+
+def run_tilt(executable, scratch, views, shape, canvas, stack_name, args):
+    w, h, d = shape
+    low = (canvas[0] - h) // 2
+    np.savetxt(scratch / "angles.tlt", [view[1] for view in views], fmt="%.12g")
+    np.savetxt(scratch / "angles.xtilt", [view[0] for view in views], fmt="%.12g")
+    parameters = (
+        f"InputProjections {stack_name}\nOutputFile volume.mrc\n"
+        f"TiltFile angles.tlt\nXTiltFile angles.xtilt\nXTiltInterp 0\n"
+        f"Width {w}\nThickness {d}\nSlice {low},{low + h - 1}\n"
+        f"Radial {args.cutoff:g} {args.falloff:g}\nMode 2\nRotateBy90\n"
+    )
+    run_imod(executable, "tilt", scratch, parameters, args)
     return scratch / "volume.mrc"
 
 
-def reconstruct(executable, images, tilts, shape, unbinned, binning, pixel, output, proj, args):
+def reconstruct(executable, ctf_executable, images, tilts, optics, shape, unbinned,
+                binning, pixel, output, proj, args):
     image_shape = read_image(images[0]).shape
-    views, canvas = aligned_geometry(tilts, image_shape, shape, unbinned, binning, pixel,
-                                     np.array([args.x0, args.y0, args.z0]))
+    origin = np.array([args.x0, args.y0, args.z0])
+    # IMOD's CTF strips have a minimum width of 128 pixels.
+    views, canvas = aligned_geometry(tilts, image_shape, shape, unbinned, binning, pixel, origin,
+                                     minimum_canvas=128 if ctf_executable else 4)
     with tempfile.TemporaryDirectory(prefix=".imod-wbp-", dir=output.parent) as directory:
         scratch = Path(directory)
         write_stack(scratch / "aligned.mrcs", images, views, canvas, image_shape,
                     binning, pixel * binning, args)
-        volume_path = run_tilt(executable, scratch, views, shape, canvas, args)
+        stack_name = "aligned.mrcs"
+        if ctf_executable:
+            center_offset = volume_center(shape) * binning + origin - np.asarray(unbinned) / 2
+            stack_name = phase_flip(ctf_executable, scratch, tilts, optics, pixel * binning,
+                                    canvas, center_offset, args)
+        volume_path = run_tilt(executable, scratch, views, shape, canvas, stack_name, args)
         with mrcfile.mmap(volume_path, mode="r+") as volume:
             if volume.data.shape != shape[::-1]:
                 raise ValueError(f"IMOD returned {volume.data.shape}; expected {shape[::-1]} (Z,Y,X)")
@@ -273,11 +343,11 @@ def reconstruct(executable, images, tilts, shape, unbinned, binning, pixel, outp
         volume_path.replace(output)
 
 
-def fingerprint(args, executable, series_path, inputs, settings):
+def fingerprint(args, executables, series_path, inputs, settings):
     arguments = {key: str(value) for key, value in vars(args).items()
                  if key not in {"only_do_unfinished", "j", "o"}}
     files = []
-    for path in dict.fromkeys([Path(__file__), Path(executable), series_path, *(x[0] for x in inputs)]):
+    for path in dict.fromkeys([Path(__file__), *map(Path, executables), series_path, *(x[0] for x in inputs)]):
         stat = path.stat()
         files.append((str(path.resolve()), stat.st_size, stat.st_mtime_ns))
     return hashlib.sha256(json.dumps([arguments, files, settings], sort_keys=True).encode()).hexdigest()
@@ -288,6 +358,13 @@ def run(args):
     if not executable:
         raise ValueError("IMOD tilt is unavailable on PATH; load the IMOD module in the job environment")
     executable = os.path.abspath(executable)
+    ctf_executable = None
+    if not args.no_ctf:
+        ctf_executable = shutil.which("ctfphaseflip")
+        if not ctf_executable:
+            raise ValueError("IMOD ctfphaseflip is unavailable on PATH; load IMOD or use --no_ctf")
+        ctf_executable = os.path.abspath(ctf_executable)
+    executables = [executable] + ([ctf_executable] if ctf_executable else [])
     source = args.t
     if args.i:
         blocks = read_star(args.i)
@@ -306,7 +383,11 @@ def run(args):
         table = table.loc[table[NAME] == args.tn].copy()
         if table.empty:
             raise ValueError(f"Tomogram {args.tn!r} not found")
-    for column in (SERIES, PIXEL):
+    required = [SERIES, PIXEL]
+    ctf_labels = ("rlnVoltage", "rlnSphericalAberration", "rlnAmplitudeContrast", "rlnTomoHand")
+    if ctf_executable:
+        required.extend(ctf_labels)
+    for column in required:
         if column not in table:
             raise ValueError(f"Input STAR is missing {column}")
     active = (1, 2) if args.generate_split_tomograms else (0,)
@@ -352,14 +433,16 @@ def run(args):
             if len(inputs) < 2:
                 raise ValueError(f"{name}: weighted backprojection requires at least two selected views")
             marker = output.with_suffix(".complete")
-            stamp = fingerprint(args, executable, series, inputs, [half, shape, binning, pixel])
+            ctf_settings = [str(row.get(label)) for label in (*ctf_labels, "rlnTomoDefocusSlope")]
+            stamp = fingerprint(args, executables, series, inputs,
+                                [half, shape, binning, pixel, ctf_settings])
             if (args.only_do_unfinished and output.is_file() and marker.is_file()
                     and marker.read_text() == stamp and (proj is None or proj.is_file())):
                 print(f"Continuing: already completed {output}", flush=True)
             else:
                 marker.unlink(missing_ok=True)
-                reconstruct(executable, inputs, selected, shape, unbinned, binning, pixel,
-                            output, proj, args)
+                reconstruct(executable, ctf_executable, inputs, selected, row, shape, unbinned,
+                            binning, pixel, output, proj, args)
                 marker.write_text(stamp)
             completed_markers.append(marker)
             table.loc[index, TOMOGRAM + (f"Half{half}" if half else "")] = str(output)
@@ -423,6 +506,8 @@ def arguments(argv):
         parser.add_argument(f"--{axis}0", type=float, default=0, help="unbinned RELION origin coordinate")
     parser.add_argument("--cutoff", type=float, default=0.5, help="IMOD radial cutoff in cycles/pixel")
     parser.add_argument("--falloff", type=float, default=0, help="IMOD Gaussian falloff sigma in cycles/pixel")
+    parser.add_argument("--no_ctf", action="store_true",
+                        help="skip IMOD phase flipping (enabled by default)")
     parser.add_argument("--keep_mean", action="store_true")
     parser.add_argument("--only_do_unfinished", action="store_true")
     parser.add_argument("--j", type=int, default=1, help="threads for alignment and IMOD tilt (default 1)")

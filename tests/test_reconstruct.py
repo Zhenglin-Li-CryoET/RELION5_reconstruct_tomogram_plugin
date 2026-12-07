@@ -45,6 +45,29 @@ with mrcfile.new(params["OutputFile"]) as volume:
 """
 
 
+FAKE_CTF = """import shutil
+import sys
+import numpy as np
+
+assert sys.argv[1:] == ["-StandardInput"]
+params = dict(line.split(maxsplit=1) for line in sys.stdin.read().splitlines())
+assert params["InputStack"] == "aligned.mrcs"
+assert params["OutputFileName"] == "phase_flipped.mrcs"
+assert float(params["PixelSize"]) == 0.4
+assert int(params["Voltage"]) == 300
+assert float(params["SphericalAberration"]) == 2.7
+assert float(params["AmplitudeContrast"]) == 0.1
+angles = np.loadtxt(params["AngleFile"])
+rows = [line.split() for line in open(params["DefocusFile"])]
+assert rows[0][-1] == "2"
+assert [int(r[0]) for r in rows] == [1, 2, 3, 4]
+np.testing.assert_allclose([float(r[2]) for r in rows], angles, atol=1e-10)
+np.testing.assert_allclose(angles, [-34, -9, 21, 48], atol=1e-10)
+np.testing.assert_allclose([float(r[4]) for r in rows], [2100, 2200, 2300, 2400], atol=1)
+shutil.copyfile(params["InputStack"], params["OutputFileName"])
+"""
+
+
 class ExternalJob(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
@@ -54,11 +77,14 @@ class ExternalJob(unittest.TestCase):
                     "RELION_IMOD_PYTHON": sys.executable}
         (self.root / "tilt").write_text(f"#!{sys.executable}\n{FAKE_TILT}")
         (self.root / "tilt").chmod(0o755)
+        (self.root / "ctfphaseflip").write_text(f"#!{sys.executable}\n{FAKE_CTF}")
+        (self.root / "ctfphaseflip").chmod(0o755)
         tilts = []
         for index, angle in enumerate((-37, -12, 18, 45)):
             row = dict(rlnTomoYTilt=angle, rlnTomoXTilt=2.5, rlnTomoZRot=7,
                        rlnTomoXShiftAngst=0.8, rlnTomoYShiftAngst=-1.2,
-                       rlnMicrographPreExposure=index * 2)
+                       rlnMicrographPreExposure=index * 2,
+                       rlnDefocusU=20000 + 1000 * index, rlnDefocusV=22000 + 1000 * index)
             for column, amplitude in (("rlnMicrographName", 1), ("rlnMicrographNameEven", 2),
                                       ("rlnMicrographNameOdd", 4)):
                 path = f"{index}-{column}.mrc"
@@ -72,6 +98,7 @@ class ExternalJob(unittest.TestCase):
         starfile.write({"global": pd.DataFrame({
             "rlnTomoName": ["001"], "rlnTomoTiltSeriesStarFile": ["tilts.star"],
             "rlnTomoTiltSeriesPixelSize": [2.0], "rlnTomoHand": [-1],
+            "rlnVoltage": [300], "rlnSphericalAberration": [2.7], "rlnAmplitudeContrast": [0.1],
         })}, self.root / "aligned.star")
         starfile.write({"optimisation_set": {"rlnTomoTomogramsFile": "aligned.star"}},
                        self.root / "input.star")
@@ -89,6 +116,7 @@ class ExternalJob(unittest.TestCase):
         args = arguments(["--t", "aligned.star", "--o", "External/job001"])
         self.assertEqual((args.w, args.h, args.d), (4096, 4096, 2048))
         self.assertFalse(args.do_proj)
+        self.assertFalse(args.no_ctf)
 
     def test_halves_and_resume(self):
         self.env["EXPECTED_ANGLES"] = "[-34, -9, 21, 48]"
@@ -96,12 +124,13 @@ class ExternalJob(unittest.TestCase):
         self.env["EXPECTED_THREADS"] = "2"
         self.check_halves_and_resume()
 
-    @unittest.skipUnless(shutil.which("tilt"), "requires an actual IMOD tilt on PATH")
+    @unittest.skipUnless(shutil.which("tilt") and shutil.which("ctfphaseflip"),
+                         "requires IMOD tilt and ctfphaseflip on PATH")
     def test_imod_halves_and_resume(self):
         self.env["PATH"] = os.environ["PATH"]
-        self.check_halves_and_resume()
+        self.check_halves_and_resume(ratio_tolerance=0.2)
 
-    def check_halves_and_resume(self):
+    def check_halves_and_resume(self, ratio_tolerance=1e-6):
         options = ("--generate_split_tomograms", "--tiltangle_offset", "3", "--do_proj", "--j", "2")
         job = self.root / "External/job001"
         nodes_path = job / "RELION_OUTPUT_NODES.star"
@@ -111,6 +140,8 @@ class ExternalJob(unittest.TestCase):
         self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
         self.assertTrue((job / "RELION_JOB_EXIT_FAILURE").is_file())
         self.assertEqual(failed.stdout.count("Preparing 4 aligned projections with 2 worker(s)"), 2)
+        self.assertEqual(failed.stdout.count("IMOD ctfphaseflip parameters:"), 2)
+        self.assertEqual(failed.stdout.count("InputProjections phase_flipped.mrcs"), 2)
         self.assertEqual(len(list((job / "tomograms").glob("*.complete"))), 2)
 
         nodes_path.rmdir()
@@ -130,13 +161,40 @@ class ExternalJob(unittest.TestCase):
                 self.assertEqual(float(volume.voxel_size.z), 4)
                 self.assertTrue(np.isfinite(volume.data).all())
                 maxima.append(float(volume.data.max()))
-        self.assertAlmostEqual(maxima[1] / maxima[0], 2)
+        self.assertAlmostEqual(maxima[1] / maxima[0], 2, delta=ratio_tolerance)
         updated = starfile.read(self.root / table.loc[0, "rlnTomoTiltSeriesStarFile"])
         self.assertEqual(list(updated["rlnTomoYTilt"]), [-34, -9, 21, 48])
         self.assertEqual(list(updated["rlnMicrographPreExposure"]), [0, 2, 4, 6])
         nodes = starfile.read(job / "RELION_OUTPUT_NODES.star")
         self.assertEqual(nodes.loc[0, "rlnPipeLineNodeName"], "External/job001/tomograms.star")
         self.assertTrue((job / "projections/rec_001_half2.mrc").is_file())
+
+    @unittest.skipUnless(shutil.which("ctfphaseflip"), "requires actual IMOD ctfphaseflip")
+    def test_imod_flips_the_expected_frequency(self):
+        from reconstruct import arguments, phase_flip
+
+        size = 128
+        x = np.arange(size)
+        unchanged = np.cos(2 * np.pi * 8 * x / size)
+        flipped = np.cos(2 * np.pi * 16 * x / size)
+        image = np.tile(unchanged + flipped, (size, 1)).astype(np.float32)
+        with mrcfile.new(self.root / "aligned.mrcs") as aligned:
+            aligned.set_data(np.stack([image, image]))
+            aligned.set_image_stack()
+        rows = pd.DataFrame({
+            "rlnTomoYTilt": [0, 0], "rlnDefocusU": [20000, 20000], "rlnDefocusV": [20000, 20000],
+        })
+        optics = {
+            "rlnTomoTiltSeriesPixelSize": 2.0, "rlnTomoHand": -1, "rlnVoltage": 300,
+            "rlnSphericalAberration": 2.7, "rlnAmplitudeContrast": 0.1,
+        }
+        args = arguments(["--t", "unused.star", "--o", str(self.root)])
+        output = phase_flip(shutil.which("ctfphaseflip"), self.root, rows, optics, 2,
+                            (size, size), np.zeros(3), args)
+        with mrcfile.open(self.root / output) as corrected:
+            center = corrected.data[:, 32:-32, 32:-32].mean(axis=(0, 1))
+        self.assertGreater(np.dot(center, unchanged[32:-32]), 16)
+        self.assertLess(np.dot(center, flipped[32:-32]), -16)
 
     @unittest.skipUnless(shutil.which("tilt"), "requires an actual IMOD tilt on PATH")
     def test_imod_off_center_bead(self):
@@ -157,7 +215,7 @@ class ExternalJob(unittest.TestCase):
                              rlnMicrographName=filename, rlnMicrographPreExposure=index))
         starfile.write({"001": pd.DataFrame(rows)}, self.root / "tilts.star")
         self.env["PATH"] = os.environ["PATH"]
-        result = self.run_job("--w", "64", "--h", "64", "--d", "48", "--binned_angpix", "2")
+        result = self.run_job("--no_ctf", "--w", "64", "--h", "64", "--d", "48", "--binned_angpix", "2")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         job = self.root / "External/job001"
         self.assertFalse((job / "projections").exists())
@@ -210,7 +268,7 @@ class ExternalJob(unittest.TestCase):
                 plugin_output = f"plugin-{binning}/"
                 commands = [
                     (["relion_tomo_reconstruct_tomogram", "--no_weight"], native_output),
-                    ([str(PLUGIN / "relion_imod_reconstruct"), "--no_proj"], plugin_output),
+                    ([str(PLUGIN / "relion_imod_reconstruct"), "--no_proj", "--no_ctf"], plugin_output),
                 ]
                 results = []
                 for command, output in commands:

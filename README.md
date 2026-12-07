@@ -1,6 +1,6 @@
 # 在 RELION 5 GUI 中用 IMOD 重构 tomogram
 
-在 RELION GUI 的 **External** 作业中读取已对齐的 tilt-series STAR，调用 IMOD 的 `tilt` 执行加权反投影（WBP），并把生成的 `tomograms.star` 注册为 RELION 重构输出。默认向 IMOD 传入 **`Radial 0.5 0`**，对应 Etomo 的标准 Gaussian cutoff 0.5 和 falloff 0。频率单位为 cycles/pixel。
+在 RELION GUI 的 **External** 作业中读取已对齐的 tilt-series STAR，默认用 IMOD 的 `ctfphaseflip` 做 CTF 相位校正，再用 `tilt` 执行加权反投影（WBP），并把生成的 `tomograms.star` 注册为 RELION 重构输出。默认向 IMOD 传入 **`Radial 0.5 0`**，对应 Etomo 的标准 Gaussian cutoff 0.5 和 falloff 0。频率单位为 cycles/pixel。
 
 适用目标为 Linux 集群上的 `relion/5.0_20260113` 和 `imod/5.0.2_cuda12`。使用现有 module 安装，不需要修改 RELION 的安装目录或重新编译。
 
@@ -20,7 +20,7 @@ conda activate relion-imod
 
 ```bash
 module load relion/5.0_20260113 imod/5.0.2_cuda12
-command -v tilt
+command -v tilt ctfphaseflip
 ```
 
 从已激活 `relion-imod` 的终端启动 GUI。队列脚本若不继承 Conda 环境，请在执行插件前激活它，或将 `RELION_IMOD_PYTHON` 设为该环境中 `bin/python` 的绝对路径。
@@ -50,15 +50,25 @@ command -v tilt
 | 设置未分箱重构原点 | `--x0`、`--y0`、`--z0` |
 | 写中心 Z 切片和 | 默认关闭（`--no_proj`）；用 `--do_proj` 开启，并可用 `--centre_proj`、`--thickness_proj` 调整 |
 | 跳过输入及参数均匹配的已完成体 | 继续中断或失败的作业时加 `--only_do_unfinished`。作业成功后清理本次输出的 `.complete` 文件 |
+| 跳过默认的 IMOD CTF 相位校正 | `--no_ctf`，例如输入图像已相位校正时 |
 | 覆盖 Etomo 滤波参数 | `--cutoff 0.5 --falloff 0`，二者均可省略 |
 
-输出包括 `tomograms.star`、`tilt_series/*.star`、`tomograms/*.mrc`，以及指定 `--do_proj` 时的 `projections/*.mrc`。去噪模式写 `_half1` 和 `_half2` 两个体及对应 STAR 字段。临时对齐堆栈放在作业输出目录下并在运行结束时清理，提交前应为一份浮点对齐堆栈及重构体预留空间。
+输出包括 `tomograms.star`、`tilt_series/*.star`、`tomograms/*.mrc`，以及指定 `--do_proj` 时的 `projections/*.mrc`。去噪模式写 `_half1` 和 `_half2` 两个体及对应 STAR 字段。临时堆栈放在作业输出目录下。默认相位校正时，两份浮点堆栈会短暂并存，请为它们和重构体预留空间。
 
 ## 兼容范围
 
 插件实现 External 作业中的 IMOD WBP。标准输入为 RELION 5 的 `data_global` + 每个 tilt series 独立 STAR，几何取自 RELION 的欧拉角和 Å 平移列。图像支持独立 MRC、`index@stack` 和具有逐倾角 STAR 的 MRC 堆栈。它以 RELION 项目根目录为工作目录，并保留输出中其他 STAR 数据字段。旧式 RELION 4 内嵌 STAR / 投影矩阵需先转换到 RELION 5 的欧拉角格式。
 
-插件对输入像素做实空间抗混叠和仿射重采样，再用 IMOD WBP 重构。它保留 STAR 中的 CTF 元数据，但这一步不应用 CTF 校正。若上游已对输入图像进行 CTF 校正，重构使用的是那些已校正的图像。RELION 原生 **Reconstruct tomograms** 作业提供 Fourier inversion、CTF/Wiener 重构和 MPI。
+## 默认 CTF 相位校正
+
+插件先对输入图像做实空间抗混叠和仿射重采样，再调用 IMOD `ctfphaseflip` 校正对齐堆栈，最后用 IMOD `tilt` 做 WBP。开启去噪输出时，even 和 odd 堆栈各自校正和重构。
+
+- 输入 STAR 可以来自 tilt-series alignment 或 CTF refinement。要使用精修的 defocus，请选 CTF refinement 作业生成的 `tomograms.star`。逐倾角 STAR 必须有 `rlnDefocusU` 和 `rlnDefocusV`（Å，正值表示 underfocus）。`data_global` 须有 `rlnVoltage`、`rlnSphericalAberration`、`rlnAmplitudeContrast` 和 `rlnTomoHand`。插件使用对齐堆栈的实际采样并换算为 nm。
+- 当前实现对每张投影使用 U/V 平均 defocus，由 IMOD 沿垂直倾斜轴的方向分条处理离焦变化。它忽略像散方向及 X tilt 引起的沿轴离焦梯度，使用当前重构的 Y tilt、RELION handedness 和 defocus slope。非零 phase-plate shift 和无效或缺失的必需 CTF 参数会使作业报错。
+- 该流程只校正相位，不做振幅反卷积。如果输入投影已经翻转过，或想把相位校正交给 IsoNet2，请在 GUI 的 **Additional arguments** 加 `--no_ctf` 来跳过本步骤。
+- 将默认流程生成的 tomogram 用于 IsoNet2 时，在 `refine` 和使用同批图像的 `predict` 中设 `--isCTFflipped True`。如果用 `--no_ctf` 且输入投影也未翻转，则使用 `--isCTFflipped False`。
+
+RELION 原生 **Reconstruct tomograms** 作业提供 Fourier inversion、CTF/Wiener 重构和 MPI。
 
 ## 验证与排错
 
@@ -79,4 +89,4 @@ python -m unittest discover -s tests -v
 - 作业失败时，先查看 External 作业目录中的 `run.err` 和 `run.out`。
 ### 已验证的版本
 
-云端通过 Conda 安装了 Bioconda RELION 包 `5.1.1-he832cf0_1`，实际可执行文件报告 RELION 5.1.0。IMOD 使用公开源码镜像的 4.8.39 CPU `tilt`（提交 `499d656`）。此组合下 8 项测试全部通过，包括 3 组实际双重构对照和真实 IMOD 两半重构。目标集群的 `relion/5.0_20260113`、`imod/5.0.2_cuda12` 以及 GUI 和队列仍需在集群上验证。
+云端通过 Conda 安装了 Bioconda RELION 包 `5.1.1-he832cf0_1`，实际可执行文件报告 RELION 5.1.0。IMOD 使用公开源码镜像的 4.8.39 CPU `tilt` 和 `ctfphaseflip`（提交 `499d656`）。此组合下 9 项测试全部通过，包括 3 组关闭相位校正的双重构对照、真实 IMOD 相位翻转和两半重构。目标集群的 `relion/5.0_20260113`、`imod/5.0.2_cuda12` 以及 GUI 和队列仍需在集群上验证。
