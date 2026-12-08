@@ -29,6 +29,7 @@ PIXEL = "rlnTomoTiltSeriesPixelSize"
 Y_TILT = "rlnTomoYTilt"
 PRE_EXPOSURE = "rlnMicrographPreExposure"
 FRACTIONAL_DOSE = "rlnTomoImportFractionalDose"
+DEFAULT_DOSE_PER_TILT = 3.0
 TOMOGRAM = "rlnTomoReconstructedTomogram"
 PROJECTIONS = ("rlnTomogramProjection", "rlnTomogramProjectionHalf1",
                "rlnTomogramHProjectionalf2")  # Spelling in RELION 5.0.
@@ -291,23 +292,31 @@ def phase_flip(executable, scratch, tilt_rows, optics, sampling, canvas, center_
 
 def dose_table(tilts, optics, override):
     prior = tilts[PRE_EXPOSURE].to_numpy(dtype=float)
+    name = optics.get(NAME, "Tilt series")
     if not np.isfinite(prior).all() or (prior < 0).any() or len(np.unique(prior)) < 2:
-        raise ValueError("Dose weighting requires finite, nonnegative and varying per-view "
+        raise ValueError(f"{name}: dose weighting requires finite, nonnegative and varying per-view "
                          "rlnMicrographPreExposure; use --no_dose_weighting to skip")
+    rate_label = "rlnMicrographDoseRate"
+    count_label = "rlnTomoTiltMovieFrameCount"
+    rate = tilts[rate_label] if rate_label in tilts else optics.get(rate_label)
     if override is not None:
         exposure = override
+    elif count_label in tilts and rate is not None:
+        frame_counts = tilts[count_label].to_numpy(dtype=float)
+        if (not np.isfinite(frame_counts).all() or (frame_counts < 1).any()
+                or (frame_counts != np.floor(frame_counts)).any()):
+            raise ValueError(f"{name}: {count_label} must contain positive integer frame counts")
+        exposure = np.asarray(rate, dtype=float) * frame_counts
     elif pd.notna(optics.get(FRACTIONAL_DOSE)):
         exposure = float(optics[FRACTIONAL_DOSE])
     else:
-        gaps = np.diff(np.sort(prior))
-        exposure = float(np.median(gaps))
-        if not np.allclose(gaps, exposure, rtol=0.02, atol=0.02):
-            raise ValueError("Cannot infer a constant dose per tilt from pre-exposure values; "
-                             "specify --dose_per_tilt for a known constant exposure")
-        print(f"Inferred dose per tilt from pre-exposures: {exposure:g} e-/Å²", flush=True)
-    if not math.isfinite(exposure) or exposure <= 0:
-        raise ValueError("Dose per tilt must be positive; specify --dose_per_tilt if needed")
-    return np.column_stack((prior, np.full_like(prior, exposure)))
+        exposure = DEFAULT_DOSE_PER_TILT
+        print(f"{name}: no per-tilt exposure metadata, using default {exposure:g} e-/Å²",
+              flush=True)
+    exposure = np.broadcast_to(exposure, prior.shape)
+    if not np.isfinite(exposure).all() or (exposure <= 0).any():
+        raise ValueError(f"{name}: dose per tilt must be finite and positive")
+    return np.column_stack((prior, exposure))
 
 
 def dose_weight(executable, scratch, stack_name, doses, voltage, sampling, canvas, args):
@@ -565,7 +574,8 @@ def arguments(argv):
     parser.add_argument("--no_dose_weighting", action="store_true",
                         help="skip IMOD mtffilter dose weighting (enabled by default)")
     parser.add_argument("--dose_per_tilt", type=float,
-                        help="known constant exposure per tilt image in e-/Å²")
+                        help=f"override the exposure per tilt image in e-/Å² "
+                             f"(fallback without metadata: {DEFAULT_DOSE_PER_TILT:g})")
     parser.add_argument("--no_ctf", action="store_true",
                         help="skip IMOD phase flipping (enabled by default)")
     parser.add_argument("--keep_mean", action="store_true")

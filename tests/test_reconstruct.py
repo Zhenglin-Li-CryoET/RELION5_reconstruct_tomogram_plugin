@@ -80,7 +80,7 @@ assert params["TypeOfDoseFile"] == "2"
 assert params["Voltage"] == "300"
 assert float(params["PixelSize"]) == 0.4
 np.testing.assert_array_equal(np.loadtxt(params["DoseWeightingFile"]),
-                              [[0, 2], [2, 2], [4, 2], [6, 2]])
+                              [[0, 3], [3, 3], [6, 3], [9, 3]])
 shutil.copyfile(params["InputFile"], params["OutputFile"])
 """
 
@@ -102,7 +102,7 @@ class ExternalJob(unittest.TestCase):
         for index, angle in enumerate((-37, -12, 18, 45)):
             row = dict(rlnTomoYTilt=angle, rlnTomoXTilt=2.5, rlnTomoZRot=7,
                        rlnTomoXShiftAngst=0.8, rlnTomoYShiftAngst=-1.2,
-                       rlnMicrographPreExposure=index * 2,
+                       rlnMicrographPreExposure=index * 3,
                        rlnDefocusU=20000 + 1000 * index, rlnDefocusV=22000 + 1000 * index)
             for column, amplitude in (("rlnMicrographName", 1), ("rlnMicrographNameEven", 2),
                                       ("rlnMicrographNameOdd", 4)):
@@ -142,12 +142,16 @@ class ExternalJob(unittest.TestCase):
         from reconstruct import dose_table
 
         views = pd.DataFrame({"rlnMicrographPreExposure": [4, 0, 6, 2]})
-        np.testing.assert_array_equal(dose_table(views, {}, None), [[4, 2], [0, 2], [6, 2], [2, 2]])
         views.loc[2, "rlnMicrographPreExposure"] = 8
-        with self.assertRaisesRegex(ValueError, "Cannot infer"):
-            dose_table(views, {}, None)
+        np.testing.assert_array_equal(dose_table(views, {}, None), [[4, 3], [0, 3], [8, 3], [2, 3]])
+        np.testing.assert_array_equal(dose_table(views, {"rlnTomoImportFractionalDose": 1}, None),
+                                      [[4, 1], [0, 1], [8, 1], [2, 1]])
         np.testing.assert_array_equal(dose_table(views, {"rlnTomoImportFractionalDose": 1}, 2),
                                       [[4, 2], [0, 2], [8, 2], [2, 2]])
+        views["rlnMicrographDoseRate"] = [0.5, 0.25, 0.5, 0.25]
+        views["rlnTomoTiltMovieFrameCount"] = [4, 8, 6, 4]
+        np.testing.assert_array_equal(dose_table(views, {}, None), [[4, 2], [0, 2], [8, 3], [2, 1]])
+        np.testing.assert_array_equal(dose_table(views, {}, 2), [[4, 2], [0, 2], [8, 2], [2, 2]])
 
     @unittest.skipUnless(shutil.which("mtffilter"), "requires actual IMOD mtffilter")
     def test_imod_filters_late_dose_more_strongly(self):
@@ -215,7 +219,7 @@ class ExternalJob(unittest.TestCase):
         self.assertAlmostEqual(maxima[1] / maxima[0], 2, delta=ratio_tolerance)
         updated = starfile.read(self.root / table.loc[0, "rlnTomoTiltSeriesStarFile"])
         self.assertEqual(list(updated["rlnTomoYTilt"]), [-34, -9, 21, 48])
-        self.assertEqual(list(updated["rlnMicrographPreExposure"]), [0, 2, 4, 6])
+        self.assertEqual(list(updated["rlnMicrographPreExposure"]), [0, 3, 6, 9])
         nodes = starfile.read(job / "RELION_OUTPUT_NODES.star")
         self.assertEqual(nodes.loc[0, "rlnPipeLineNodeName"], "External/job001/tomograms.star")
         self.assertTrue((job / "projections/rec_001_half2.mrc").is_file())

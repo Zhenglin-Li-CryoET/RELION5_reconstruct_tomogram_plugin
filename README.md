@@ -29,10 +29,10 @@ command -v tilt ctfphaseflip mtffilter
 
 1. 从 RELION 项目根目录启动常用的 tomography GUI。完成 tilt-series alignment 后，选择 **External**。
 2. 在 **External executable** 中填入共享目录下 `relion_imod_reconstruct` 的绝对路径。其他 External 输入选择框留空。
-3. 在 **Running → Additional arguments** 中输入以下参数，将 STAR 路径和尺寸改为项目所需的值。RELION 会提供输出目录和线程数。
+3. 在 **Running → Additional arguments** 中输入以下参数，将 STAR 路径、尺寸和单倾角总曝光剂量改为项目的实际值。RELION 会提供输出目录和线程数。
 
    ```text
-   --t AlignTiltSeries/job010/aligned_tilt_series.star --w 4096 --h 4096 --d 2048 --binned_angpix 7.612 --generate_split_tomograms
+   --t AlignTiltSeries/job010/aligned_tilt_series.star --w 4096 --h 4096 --d 2048 --binned_angpix 7.612 --generate_split_tomograms --dose_per_tilt 3
    ```
 
    也可用 **ParamN - label / value** 输入带值的参数，例如 label 填 `t`、value 填 STAR 路径。开关参数直接放在 **Additional arguments**。路径含空格时，在 GUI 的命令参数中加引号。
@@ -52,7 +52,7 @@ command -v tilt ctfphaseflip mtffilter
 | 跳过输入及参数均匹配的已完成体 | 继续中断或失败的作业时加 `--only_do_unfinished`。作业成功后清理本次输出的 `.complete` 文件 |
 | 跳过默认的 IMOD CTF 相位校正 | `--no_ctf`，例如输入图像已相位校正时 |
 | 跳过默认的剂量加权 | `--no_dose_weighting`，例如输入投影已做剂量加权时 |
-| 指定已知的单倾角曝光剂量 | `--dose_per_tilt 2.5`，单位 e⁻/Å² |
+| 指定已知的单倾角曝光剂量 | `--dose_per_tilt 3`，单位 e⁻/Å² |
 | 覆盖 Etomo 滤波参数 | `--cutoff 0.5 --falloff 0`，二者均可省略 |
 
 输出包括 `tomograms.star`、`tilt_series/*.star`、`tomograms/*.mrc`，以及指定 `--do_proj` 时的 `projections/*.mrc`。去噪模式写 `_half1` 和 `_half2` 两个体及对应 STAR 字段。临时堆栈放在作业输出目录下。默认预处理时，两份浮点堆栈会短暂并存，请为它们和重构体预留空间。
@@ -74,7 +74,7 @@ command -v tilt ctfphaseflip mtffilter
 
 插件在调用 `tilt` 前，通过支持剂量加权的 IMOD `mtffilter` 按投影累计曝光衰减高频。它从逐倾角 STAR 读 `rlnMicrographPreExposure`（该次曝光前的累计剂量，单位 e⁻/Å²），并按堆栈顺序传入 IMOD。Dose-symmetric 或按倾角重新排序的堆栈保留每张投影原来的累计剂量。两半重构使用相同的物理照射历史，even/odd 拆分不会将累计剂量除以二。
 
-- 单次倾角曝光剂量依次使用显式的 `--dose_per_tilt`、全局 STAR 中的 `rlnTomoImportFractionalDose`，或在相邻采集的投影均保留时从近似等间隔的累计剂量推断。中间有缺失投影且无法可靠推断时，如果采集的曝光剂量固定，请填入已知的 `--dose_per_tilt`。累计剂量缺失、无效或全部相同时，插件会报错；需要使用正确的 STAR 或关闭该步骤。
+- 单次倾角曝光剂量依次使用显式的 `--dose_per_tilt`、RELION 的每帧剂量 `rlnMicrographDoseRate` 乘以逐倾角电影帧数 `rlnTomoTiltMovieFrameCount`、全局 STAR 中的 `rlnTomoImportFractionalDose`。缺少这些信息时，默认使用 **3 e⁻/Å²**，并在日志中注明。GUI 示例显式填写 `--dose_per_tilt 3`；如果实际采集剂量不同，换成记录的值。每张图的累计剂量仍读自 STAR，累计剂量缺失、无效或全部相同时作业会报错。
 - IMOD 此模式支持 200 和 300 kV，从全局 STAR 的 `rlnVoltage` 读取。采样使用对齐堆栈的实际像素尺寸。
 - 已做过剂量加权的输入应加 `--no_dose_weighting`，避免重复衰减。校正后的临时堆栈只用于本次重构。输出的逐倾角 STAR 仍引用原始投影。
 
