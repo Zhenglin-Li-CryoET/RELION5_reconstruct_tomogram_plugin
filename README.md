@@ -1,6 +1,6 @@
 # 在 RELION 5 GUI 中用 IMOD 重构 tomogram
 
-在 RELION GUI 的 **External** 作业中读取已对齐的 tilt-series STAR，默认用 IMOD 的 `ctfphaseflip` 做 CTF 相位校正，再用 `tilt` 执行加权反投影（WBP），并把生成的 `tomograms.star` 注册为 RELION 重构输出。默认向 IMOD 传入 **`Radial 0.5 0`**，对应 Etomo 的标准 Gaussian cutoff 0.5 和 falloff 0。频率单位为 cycles/pixel。
+在 RELION GUI 的 **External** 作业中读取已对齐的 tilt-series STAR，默认用 IMOD 的 `ctfphaseflip` 做 CTF 相位校正、用 `mtffilter` 做剂量加权，再用 `tilt` 执行加权反投影（WBP），并把生成的 `tomograms.star` 注册为 RELION 重构输出。默认向 IMOD 传入 **`Radial 0.5 0`**，对应 Etomo 的标准 Gaussian cutoff 0.5 和 falloff 0。频率单位为 cycles/pixel。
 
 适用目标为 Linux 集群上的 `relion/5.0_20260113` 和 `imod/5.0.2_cuda12`。使用现有 module 安装，不需要修改 RELION 的安装目录或重新编译。
 
@@ -20,7 +20,7 @@ conda activate relion-imod
 
 ```bash
 module load relion/5.0_20260113 imod/5.0.2_cuda12
-command -v tilt ctfphaseflip
+command -v tilt ctfphaseflip mtffilter
 ```
 
 从已激活 `relion-imod` 的终端启动 GUI。队列脚本若不继承 Conda 环境，请在执行插件前激活它，或将 `RELION_IMOD_PYTHON` 设为该环境中 `bin/python` 的绝对路径。
@@ -51,9 +51,11 @@ command -v tilt ctfphaseflip
 | 写中心 Z 切片和 | 默认关闭（`--no_proj`）；用 `--do_proj` 开启，并可用 `--centre_proj`、`--thickness_proj` 调整 |
 | 跳过输入及参数均匹配的已完成体 | 继续中断或失败的作业时加 `--only_do_unfinished`。作业成功后清理本次输出的 `.complete` 文件 |
 | 跳过默认的 IMOD CTF 相位校正 | `--no_ctf`，例如输入图像已相位校正时 |
+| 跳过默认的剂量加权 | `--no_dose_weighting`，例如输入投影已做剂量加权时 |
+| 指定已知的单倾角曝光剂量 | `--dose_per_tilt 2.5`，单位 e⁻/Å² |
 | 覆盖 Etomo 滤波参数 | `--cutoff 0.5 --falloff 0`，二者均可省略 |
 
-输出包括 `tomograms.star`、`tilt_series/*.star`、`tomograms/*.mrc`，以及指定 `--do_proj` 时的 `projections/*.mrc`。去噪模式写 `_half1` 和 `_half2` 两个体及对应 STAR 字段。临时堆栈放在作业输出目录下。默认相位校正时，两份浮点堆栈会短暂并存，请为它们和重构体预留空间。
+输出包括 `tomograms.star`、`tilt_series/*.star`、`tomograms/*.mrc`，以及指定 `--do_proj` 时的 `projections/*.mrc`。去噪模式写 `_half1` 和 `_half2` 两个体及对应 STAR 字段。临时堆栈放在作业输出目录下。默认预处理时，两份浮点堆栈会短暂并存，请为它们和重构体预留空间。
 
 ## 兼容范围
 
@@ -61,12 +63,20 @@ command -v tilt ctfphaseflip
 
 ## 默认 CTF 相位校正
 
-插件先对输入图像做实空间抗混叠和仿射重采样，再调用 IMOD `ctfphaseflip` 校正对齐堆栈，最后用 IMOD `tilt` 做 WBP。开启去噪输出时，even 和 odd 堆栈各自校正和重构。
+插件先对输入图像做实空间抗混叠和仿射重采样，再调用 IMOD `ctfphaseflip` 校正对齐堆栈，再做剂量加权和 WBP。开启去噪输出时，even 和 odd 堆栈各自完成这三个步骤。
 
 - 输入 STAR 可以来自 tilt-series alignment 或 CTF refinement。要使用精修的 defocus，请选 CTF refinement 作业生成的 `tomograms.star`。逐倾角 STAR 必须有 `rlnDefocusU` 和 `rlnDefocusV`（Å，正值表示 underfocus）。`data_global` 须有 `rlnVoltage`、`rlnSphericalAberration`、`rlnAmplitudeContrast` 和 `rlnTomoHand`。插件使用对齐堆栈的实际采样并换算为 nm。
 - 当前实现对每张投影使用 U/V 平均 defocus，由 IMOD 沿垂直倾斜轴的方向分条处理离焦变化。它忽略像散方向及 X tilt 引起的沿轴离焦梯度，使用当前重构的 Y tilt、RELION handedness 和 defocus slope。非零 phase-plate shift 和无效或缺失的必需 CTF 参数会使作业报错。
 - 该流程只校正相位，不做振幅反卷积。如果输入投影已经翻转过，或想把相位校正交给 IsoNet2，请在 GUI 的 **Additional arguments** 加 `--no_ctf` 来跳过本步骤。
 - 将默认流程生成的 tomogram 用于 IsoNet2 时，在 `refine` 和使用同批图像的 `predict` 中设 `--isCTFflipped True`。如果用 `--no_ctf` 且输入投影也未翻转，则使用 `--isCTFflipped False`。
+
+## 默认剂量加权
+
+插件在调用 `tilt` 前，通过支持剂量加权的 IMOD `mtffilter` 按投影累计曝光衰减高频。它从逐倾角 STAR 读 `rlnMicrographPreExposure`（该次曝光前的累计剂量，单位 e⁻/Å²），并按堆栈顺序传入 IMOD。Dose-symmetric 或按倾角重新排序的堆栈保留每张投影原来的累计剂量。两半重构使用相同的物理照射历史，even/odd 拆分不会将累计剂量除以二。
+
+- 单次倾角曝光剂量依次使用显式的 `--dose_per_tilt`、全局 STAR 中的 `rlnTomoImportFractionalDose`，或在相邻采集的投影均保留时从近似等间隔的累计剂量推断。中间有缺失投影且无法可靠推断时，如果采集的曝光剂量固定，请填入已知的 `--dose_per_tilt`。累计剂量缺失、无效或全部相同时，插件会报错；需要使用正确的 STAR 或关闭该步骤。
+- IMOD 此模式支持 200 和 300 kV，从全局 STAR 的 `rlnVoltage` 读取。采样使用对齐堆栈的实际像素尺寸。
+- 已做过剂量加权的输入应加 `--no_dose_weighting`，避免重复衰减。校正后的临时堆栈只用于本次重构。输出的逐倾角 STAR 仍引用原始投影。
 
 RELION 原生 **Reconstruct tomograms** 作业提供 Fourier inversion、CTF/Wiener 重构和 MPI。
 
@@ -89,4 +99,4 @@ python -m unittest discover -s tests -v
 - 作业失败时，先查看 External 作业目录中的 `run.err` 和 `run.out`。
 ### 已验证的版本
 
-云端通过 Conda 安装了 Bioconda RELION 包 `5.1.1-he832cf0_1`，实际可执行文件报告 RELION 5.1.0。IMOD 使用公开源码镜像的 4.8.39 CPU `tilt` 和 `ctfphaseflip`（提交 `499d656`）。此组合下 9 项测试全部通过，包括 3 组关闭相位校正的双重构对照、真实 IMOD 相位翻转和两半重构。目标集群的 `relion/5.0_20260113`、`imod/5.0.2_cuda12` 以及 GUI 和队列仍需在集群上验证。
+云端通过 Conda 安装了 Bioconda RELION 包 `5.1.1-he832cf0_1`，实际可执行文件报告 RELION 5.1.0。IMOD 使用公开源码镜像的 4.8.39 CPU `tilt` 和 `ctfphaseflip`（提交 `499d656`）。剂量加权使用从 IMOD 4.11.25 源码镜像构建的 `mtffilter`（提交 `2435301`）。此组合下 11 项测试全部通过，包括 3 组关闭预处理的双重构对照、真实 IMOD 相位翻转、剂量加权和两半重构。目标集群的 `relion/5.0_20260113`、`imod/5.0.2_cuda12` 以及 GUI 和队列仍需在集群上验证。

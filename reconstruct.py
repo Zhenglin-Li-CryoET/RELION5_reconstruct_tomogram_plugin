@@ -27,6 +27,8 @@ SERIES = "rlnTomoTiltSeriesStarFile"
 STACK = "rlnTomoTiltSeriesName"
 PIXEL = "rlnTomoTiltSeriesPixelSize"
 Y_TILT = "rlnTomoYTilt"
+PRE_EXPOSURE = "rlnMicrographPreExposure"
+FRACTIONAL_DOSE = "rlnTomoImportFractionalDose"
 TOMOGRAM = "rlnTomoReconstructedTomogram"
 PROJECTIONS = ("rlnTomogramProjection", "rlnTomogramProjectionHalf1",
                "rlnTomogramHProjectionalf2")  # Spelling in RELION 5.0.
@@ -287,6 +289,42 @@ def phase_flip(executable, scratch, tilt_rows, optics, sampling, canvas, center_
     return "phase_flipped.mrcs"
 
 
+def dose_table(tilts, optics, override):
+    prior = tilts[PRE_EXPOSURE].to_numpy(dtype=float)
+    if not np.isfinite(prior).all() or (prior < 0).any() or len(np.unique(prior)) < 2:
+        raise ValueError("Dose weighting requires finite, nonnegative and varying per-view "
+                         "rlnMicrographPreExposure; use --no_dose_weighting to skip")
+    if override is not None:
+        exposure = override
+    elif pd.notna(optics.get(FRACTIONAL_DOSE)):
+        exposure = float(optics[FRACTIONAL_DOSE])
+    else:
+        gaps = np.diff(np.sort(prior))
+        exposure = float(np.median(gaps))
+        if not np.allclose(gaps, exposure, rtol=0.02, atol=0.02):
+            raise ValueError("Cannot infer a constant dose per tilt from pre-exposure values; "
+                             "specify --dose_per_tilt for a known constant exposure")
+        print(f"Inferred dose per tilt from pre-exposures: {exposure:g} e-/Å²", flush=True)
+    if not math.isfinite(exposure) or exposure <= 0:
+        raise ValueError("Dose per tilt must be positive; specify --dose_per_tilt if needed")
+    return np.column_stack((prior, np.full_like(prior, exposure)))
+
+
+def dose_weight(executable, scratch, stack_name, doses, voltage, sampling, canvas, args):
+    np.savetxt(scratch / "dose.txt", doses, fmt="%.12g")
+    parameters = (
+        f"InputFile {stack_name}\nOutputFile dose_weighted.mrcs\nModeToOutput 2\n"
+        f"DoseWeightingFile dose.txt\nTypeOfDoseFile 2\nVoltage {int(voltage)}\n"
+        f"PixelSize {sampling / 10:.12g}\n"
+    )
+    run_imod(executable, "mtffilter", scratch, parameters, args)
+    with mrcfile.mmap(scratch / "dose_weighted.mrcs", mode="r") as weighted:
+        if weighted.data.shape != (len(doses), *canvas):
+            raise ValueError("IMOD mtffilter returned an unexpected projection stack shape")
+    (scratch / stack_name).unlink()
+    return "dose_weighted.mrcs"
+
+
 def run_tilt(executable, scratch, views, shape, canvas, stack_name, args):
     w, h, d = shape
     low = (canvas[0] - h) // 2
@@ -302,8 +340,8 @@ def run_tilt(executable, scratch, views, shape, canvas, stack_name, args):
     return scratch / "volume.mrc"
 
 
-def reconstruct(executable, ctf_executable, images, tilts, optics, shape, unbinned,
-                binning, pixel, output, proj, args):
+def reconstruct(executable, ctf_executable, dose_executable, images, tilts, optics, doses,
+                shape, unbinned, binning, pixel, output, proj, args):
     image_shape = read_image(images[0]).shape
     origin = np.array([args.x0, args.y0, args.z0])
     # IMOD's CTF strips have a minimum width of 128 pixels.
@@ -318,6 +356,9 @@ def reconstruct(executable, ctf_executable, images, tilts, optics, shape, unbinn
             center_offset = volume_center(shape) * binning + origin - np.asarray(unbinned) / 2
             stack_name = phase_flip(ctf_executable, scratch, tilts, optics, pixel * binning,
                                     canvas, center_offset, args)
+        if dose_executable:
+            stack_name = dose_weight(dose_executable, scratch, stack_name, doses,
+                                     float(optics["rlnVoltage"]), pixel * binning, canvas, args)
         volume_path = run_tilt(executable, scratch, views, shape, canvas, stack_name, args)
         with mrcfile.mmap(volume_path, mode="r+") as volume:
             if volume.data.shape != shape[::-1]:
@@ -364,7 +405,13 @@ def run(args):
         if not ctf_executable:
             raise ValueError("IMOD ctfphaseflip is unavailable on PATH; load IMOD or use --no_ctf")
         ctf_executable = os.path.abspath(ctf_executable)
-    executables = [executable] + ([ctf_executable] if ctf_executable else [])
+    dose_executable = None
+    if not args.no_dose_weighting:
+        dose_executable = shutil.which("mtffilter")
+        if not dose_executable:
+            raise ValueError("IMOD mtffilter is unavailable on PATH; load IMOD or use --no_dose_weighting")
+        dose_executable = os.path.abspath(dose_executable)
+    executables = [tool for tool in (executable, ctf_executable, dose_executable) if tool]
     source = args.t
     if args.i:
         blocks = read_star(args.i)
@@ -387,6 +434,8 @@ def run(args):
     ctf_labels = ("rlnVoltage", "rlnSphericalAberration", "rlnAmplitudeContrast", "rlnTomoHand")
     if ctf_executable:
         required.extend(ctf_labels)
+    if dose_executable and "rlnVoltage" not in required:
+        required.append("rlnVoltage")
     for column in required:
         if column not in table:
             raise ValueError(f"Input STAR is missing {column}")
@@ -406,7 +455,7 @@ def run(args):
         tilt_blocks = read_star(series)
         tilt_name, tilts = loop_with(tilt_blocks, Y_TILT)
         tilts = tilts.copy()
-        if tilts.empty or "rlnMicrographPreExposure" not in tilts:
+        if tilts.empty or PRE_EXPOSURE not in tilts:
             raise ValueError(f"{series}: expected views and rlnMicrographPreExposure")
         pixel = float(row[PIXEL])
         if not math.isfinite(pixel) or pixel <= 0:
@@ -419,6 +468,11 @@ def run(args):
         if min(shape) < 2:
             raise ValueError(f"Output volume dimensions are too small: {shape}")
         tilts[Y_TILT] = tilts[Y_TILT].astype(float) + args.tiltangle_offset
+        doses = None
+        if dose_executable:
+            if float(row["rlnVoltage"]) not in (200, 300):
+                raise ValueError("IMOD dose weighting requires 200 or 300 kV")
+            doses = dose_table(tilts, row, args.dose_per_tilt)
         for half in active:
             suffix = f"_half{half}" if half else ""
             output = args.o / "tomograms" / f"rec_{name}{suffix}.mrc"
@@ -435,14 +489,16 @@ def run(args):
             marker = output.with_suffix(".complete")
             ctf_settings = [str(row.get(label)) for label in (*ctf_labels, "rlnTomoDefocusSlope")]
             stamp = fingerprint(args, executables, series, inputs,
-                                [half, shape, binning, pixel, ctf_settings])
+                                [half, shape, binning, pixel, ctf_settings,
+                                 doses[selection].tolist() if doses is not None else None])
             if (args.only_do_unfinished and output.is_file() and marker.is_file()
                     and marker.read_text() == stamp and (proj is None or proj.is_file())):
                 print(f"Continuing: already completed {output}", flush=True)
             else:
                 marker.unlink(missing_ok=True)
-                reconstruct(executable, ctf_executable, inputs, selected, row, shape, unbinned,
-                            binning, pixel, output, proj, args)
+                selected_doses = doses[selection] if doses is not None else None
+                reconstruct(executable, ctf_executable, dose_executable, inputs, selected, row,
+                            selected_doses, shape, unbinned, binning, pixel, output, proj, args)
                 marker.write_text(stamp)
             completed_markers.append(marker)
             table.loc[index, TOMOGRAM + (f"Half{half}" if half else "")] = str(output)
@@ -506,6 +562,10 @@ def arguments(argv):
         parser.add_argument(f"--{axis}0", type=float, default=0, help="unbinned RELION origin coordinate")
     parser.add_argument("--cutoff", type=float, default=0.5, help="IMOD radial cutoff in cycles/pixel")
     parser.add_argument("--falloff", type=float, default=0, help="IMOD Gaussian falloff sigma in cycles/pixel")
+    parser.add_argument("--no_dose_weighting", action="store_true",
+                        help="skip IMOD mtffilter dose weighting (enabled by default)")
+    parser.add_argument("--dose_per_tilt", type=float,
+                        help="known constant exposure per tilt image in e-/Å²")
     parser.add_argument("--no_ctf", action="store_true",
                         help="skip IMOD phase flipping (enabled by default)")
     parser.add_argument("--keep_mean", action="store_true")
@@ -523,6 +583,9 @@ def arguments(argv):
     sampling = args.bin if args.binned_angpix is None else args.binned_angpix
     if not math.isfinite(sampling) or sampling <= 0:
         parser.error("Sampling must be finite and positive")
+    if args.dose_per_tilt is not None and (
+            args.no_dose_weighting or not math.isfinite(args.dose_per_tilt) or args.dose_per_tilt <= 0):
+        parser.error("--dose_per_tilt must be positive and requires dose weighting")
     if args.split_by_tilt and not args.generate_split_tomograms:
         parser.error("--split_by_tilt requires --generate_split_tomograms")
     return args

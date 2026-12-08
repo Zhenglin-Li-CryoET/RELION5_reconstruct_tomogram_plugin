@@ -68,6 +68,23 @@ shutil.copyfile(params["InputStack"], params["OutputFileName"])
 """
 
 
+FAKE_DOSE = """import shutil
+import sys
+import numpy as np
+
+assert sys.argv[1:] == ["-StandardInput"]
+params = dict(line.split(maxsplit=1) for line in sys.stdin.read().splitlines())
+assert params["InputFile"] == "phase_flipped.mrcs"
+assert params["ModeToOutput"] == "2"
+assert params["TypeOfDoseFile"] == "2"
+assert params["Voltage"] == "300"
+assert float(params["PixelSize"]) == 0.4
+np.testing.assert_array_equal(np.loadtxt(params["DoseWeightingFile"]),
+                              [[0, 2], [2, 2], [4, 2], [6, 2]])
+shutil.copyfile(params["InputFile"], params["OutputFile"])
+"""
+
+
 class ExternalJob(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
@@ -79,6 +96,8 @@ class ExternalJob(unittest.TestCase):
         (self.root / "tilt").chmod(0o755)
         (self.root / "ctfphaseflip").write_text(f"#!{sys.executable}\n{FAKE_CTF}")
         (self.root / "ctfphaseflip").chmod(0o755)
+        (self.root / "mtffilter").write_text(f"#!{sys.executable}\n{FAKE_DOSE}")
+        (self.root / "mtffilter").chmod(0o755)
         tilts = []
         for index, angle in enumerate((-37, -12, 18, 45)):
             row = dict(rlnTomoYTilt=angle, rlnTomoXTilt=2.5, rlnTomoZRot=7,
@@ -117,6 +136,37 @@ class ExternalJob(unittest.TestCase):
         self.assertEqual((args.w, args.h, args.d), (4096, 4096, 2048))
         self.assertFalse(args.do_proj)
         self.assertFalse(args.no_ctf)
+        self.assertFalse(args.no_dose_weighting)
+
+    def test_dose_table_preserves_acquisition_doses_in_stack_order(self):
+        from reconstruct import dose_table
+
+        views = pd.DataFrame({"rlnMicrographPreExposure": [4, 0, 6, 2]})
+        np.testing.assert_array_equal(dose_table(views, {}, None), [[4, 2], [0, 2], [6, 2], [2, 2]])
+        views.loc[2, "rlnMicrographPreExposure"] = 8
+        with self.assertRaisesRegex(ValueError, "Cannot infer"):
+            dose_table(views, {}, None)
+        np.testing.assert_array_equal(dose_table(views, {"rlnTomoImportFractionalDose": 1}, 2),
+                                      [[4, 2], [0, 2], [8, 2], [2, 2]])
+
+    @unittest.skipUnless(shutil.which("mtffilter"), "requires actual IMOD mtffilter")
+    def test_imod_filters_late_dose_more_strongly(self):
+        from reconstruct import arguments, dose_weight
+
+        size = 128
+        tone = np.cos(2 * np.pi * 24 * np.arange(size) / size)
+        image = np.tile(tone, (size, 1)).astype(np.float32)
+        with mrcfile.new(self.root / "aligned.mrcs") as aligned:
+            aligned.set_data(np.stack([image, image]))
+            aligned.set_image_stack()
+            aligned.voxel_size = 2
+        args = arguments(["--t", "unused.star", "--o", str(self.root)])
+        output = dose_weight(shutil.which("mtffilter"), self.root, "aligned.mrcs",
+                             np.array([[0, 2], [70, 2]]), 300, 2, (size, size), args)
+        with mrcfile.open(self.root / output) as weighted:
+            amplitudes = weighted.data.mean(axis=1) @ tone
+        self.assertGreater(amplitudes[0], 0)
+        self.assertLess(abs(amplitudes[1]), amplitudes[0] / 2)
 
     def test_halves_and_resume(self):
         self.env["EXPECTED_ANGLES"] = "[-34, -9, 21, 48]"
@@ -124,8 +174,8 @@ class ExternalJob(unittest.TestCase):
         self.env["EXPECTED_THREADS"] = "2"
         self.check_halves_and_resume()
 
-    @unittest.skipUnless(shutil.which("tilt") and shutil.which("ctfphaseflip"),
-                         "requires IMOD tilt and ctfphaseflip on PATH")
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("tilt", "ctfphaseflip", "mtffilter")),
+                         "requires IMOD tilt, ctfphaseflip and mtffilter on PATH")
     def test_imod_halves_and_resume(self):
         self.env["PATH"] = os.environ["PATH"]
         self.check_halves_and_resume(ratio_tolerance=0.2)
@@ -141,7 +191,8 @@ class ExternalJob(unittest.TestCase):
         self.assertTrue((job / "RELION_JOB_EXIT_FAILURE").is_file())
         self.assertEqual(failed.stdout.count("Preparing 4 aligned projections with 2 worker(s)"), 2)
         self.assertEqual(failed.stdout.count("IMOD ctfphaseflip parameters:"), 2)
-        self.assertEqual(failed.stdout.count("InputProjections phase_flipped.mrcs"), 2)
+        self.assertEqual(failed.stdout.count("IMOD mtffilter parameters:"), 2)
+        self.assertEqual(failed.stdout.count("InputProjections dose_weighted.mrcs"), 2)
         self.assertEqual(len(list((job / "tomograms").glob("*.complete"))), 2)
 
         nodes_path.rmdir()
@@ -215,7 +266,7 @@ class ExternalJob(unittest.TestCase):
                              rlnMicrographName=filename, rlnMicrographPreExposure=index))
         starfile.write({"001": pd.DataFrame(rows)}, self.root / "tilts.star")
         self.env["PATH"] = os.environ["PATH"]
-        result = self.run_job("--no_ctf", "--w", "64", "--h", "64", "--d", "48", "--binned_angpix", "2")
+        result = self.run_job("--no_ctf", "--no_dose_weighting", "--w", "64", "--h", "64", "--d", "48", "--binned_angpix", "2")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         job = self.root / "External/job001"
         self.assertFalse((job / "projections").exists())
@@ -268,7 +319,7 @@ class ExternalJob(unittest.TestCase):
                 plugin_output = f"plugin-{binning}/"
                 commands = [
                     (["relion_tomo_reconstruct_tomogram", "--no_weight"], native_output),
-                    ([str(PLUGIN / "relion_imod_reconstruct"), "--no_proj", "--no_ctf"], plugin_output),
+                    ([str(PLUGIN / "relion_imod_reconstruct"), "--no_proj", "--no_ctf", "--no_dose_weighting"], plugin_output),
                 ]
                 results = []
                 for command, output in commands:
